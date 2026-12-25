@@ -63,6 +63,18 @@ function extractDirectImagePrompt(
   );
   if (suffixMatch?.[1]?.trim()) return suffixMatch[1].trim();
 
+  // Matches short noun phrases without a verb: "ball image", "red rose photo"
+  const nounMatch = trimmed.match(
+    /^(?:an?\s+|some\s+)?(.{1,60}?)\s+(?:ai\s+)?(?:image|picture|photo|illustration|artwork|wallpaper|logo|dp)$/i
+  );
+  if (nounMatch?.[1]?.trim()) return nounMatch[1].trim();
+
+  // Matches Hinglish phrasing: "cow ki photo", "heart ka image"
+  const hinglishMatch = trimmed.match(
+    /^(.{1,50}?)\s+(?:ki|ka|ke)\s+(?:photo|image|pic|picture)$/i
+  );
+  if (hinglishMatch?.[1]?.trim()) return hinglishMatch[1].trim();
+
   return null;
 }
 
