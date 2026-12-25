@@ -762,6 +762,18 @@ export default function Home() {
               </div>
             )}
 
+            {mode === "image" && (
+              <div
+                className={`text-xs text-center px-3 py-1.5 rounded-xl border ${
+                  darkMode
+                    ? "bg-blue-950/40 border-blue-800/50 text-blue-300"
+                    : "bg-blue-50 border-blue-200 text-blue-700"
+                }`}
+              >
+                🎨 <strong>Image Mode:</strong> 5 fast images/day per user. After that, free backup images have a ~45s cooldown.
+              </div>
+            )}
+
             <form
               onSubmit={handleSubmit}
               className={`flex items-center gap-1.5 px-2.5 py-2 rounded-full ${bgSurface} border transition-all ${
