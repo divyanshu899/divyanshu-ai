@@ -16,7 +16,10 @@ interface IncomingMessage {
 }
 
 function formatErrorMessage(error: unknown): string {
-  const raw = error instanceof Error ? error.message : String(error || "Something went wrong");
+  const raw =
+    error instanceof Error
+      ? error.message
+      : String(error || "Something went wrong");
   try {
     const parsed = JSON.parse(raw);
     if (parsed?.error?.message) return parsed.error.message;
@@ -31,7 +34,8 @@ export async function POST(req: NextRequest) {
     const {
       messages,
       mode,
-    }: { messages: IncomingMessage[]; mode?: "chat" | "image" } = await req.json();
+    }: { messages: IncomingMessage[]; mode?: "chat" | "image" } =
+      await req.json();
 
     if (!messages || !Array.isArray(messages) || messages.length === 0) {
       return NextResponse.json(
@@ -40,7 +44,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 1. IMAGE GENERATION MODE (AI Studio compatible via generateContent)
+    // 1. IMAGE GENERATION MODE
     if (mode === "image") {
       const lastPrompt = messages[messages.length - 1]?.content?.trim();
       if (!lastPrompt) {
@@ -50,12 +54,11 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      // Try Google's current image models first (works automatically if billing is enabled)
       const imageModels = [
-        "gemini-2.5-flash-image",
-        "gemini-2.0-flash-exp-image-generation",
+        "gemini-3.1-flash-lite-image",
+        "gemini-nano-banana-3",
       ];
-
-      let lastErr: unknown = null;
 
       for (const modelName of imageModels) {
         try {
@@ -85,22 +88,24 @@ export async function POST(req: NextRequest) {
               image: `data:${mimeType};base64,${imagePart.inlineData.data}`,
             });
           }
-        } catch (err) {
-          lastErr = err;
+        } catch {
+          // Continue to next model / free fallback
         }
       }
 
-      return NextResponse.json(
-        {
-          error:
-            formatErrorMessage(lastErr) ||
-            "Image generation is not enabled on this API key tier right now.",
-        },
-        { status: 500 }
-      );
+      // Free fallback (no API key required) when Gemini API is on the free tier
+      const seed = Math.floor(Math.random() * 1000000);
+      const imageUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(
+        lastPrompt
+      )}?width=768&height=768&seed=${seed}&nologo=true`;
+
+      return NextResponse.json({
+        text: `Here is your generated image for: **${lastPrompt}**`,
+        image: imageUrl,
+      });
     }
 
-    // 2. MULTIMODAL CHAT MODE (Text + Images + PDFs + Audio)
+    // 2. MULTIMODAL CHAT MODE (Text + Images + PDFs + Audio + Live Web Search)
     const contents = messages.map((m) => {
       const parts: Array<
         { text: string } | { inlineData: { mimeType: string; data: string } }
@@ -131,36 +136,36 @@ export async function POST(req: NextRequest) {
       };
     });
 
-    const generateWithRetry = async () => {
+    const systemInstruction =
+      "You are Divyanshu AI, a brilliant, helpful, and concise personal AI assistant.";
+
+    const generateResponse = async () => {
       try {
+        // First try with Google Search enabled for real-time news & info
         return await ai.models.generateContent({
           model: "gemini-3.5-flash-lite",
           contents,
           config: {
-            systemInstruction:
-              "You are Divyanshu AI, a brilliant, helpful, and concise personal AI assistant.",
+            systemInstruction,
+            temperature: 0.7,
+            tools: [{ googleSearch: {} }],
+          },
+        });
+      } catch {
+        // Fallback without search tool (handles audio/file edge cases or temporary spikes)
+        await new Promise((r) => setTimeout(r, 800));
+        return await ai.models.generateContent({
+          model: "gemini-3.5-flash-lite",
+          contents,
+          config: {
+            systemInstruction,
             temperature: 0.7,
           },
         });
-      } catch (err: unknown) {
-        const msg = formatErrorMessage(err);
-        if (msg.includes("503") || msg.toLowerCase().includes("overloaded")) {
-          await new Promise((r) => setTimeout(r, 1500));
-          return await ai.models.generateContent({
-            model: "gemini-3.5-flash-lite",
-            contents,
-            config: {
-              systemInstruction:
-                "You are Divyanshu AI, a brilliant, helpful, and concise personal AI assistant.",
-              temperature: 0.7,
-            },
-          });
-        }
-        throw err;
       }
     };
 
-    const response = await generateWithRetry();
+    const response = await generateResponse();
     return NextResponse.json({ text: response.text || "No response generated." });
   } catch (error: unknown) {
     console.error("Gemini API Error:", error);
