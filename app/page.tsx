@@ -625,8 +625,8 @@ export default function Home() {
             darkMode ? "bg-[#131314]/90" : "bg-white/90"
           } backdrop-blur-md`}
         >
-          <div className="max-w-5xl mx-auto px-2.5 sm:px-6 h-16 flex items-center justify-between gap-1.5 sm:gap-2">
-            <div className="flex items-center gap-2 min-w-0">
+          <div className="max-w-5xl mx-auto px-2 sm:px-6 h-16 flex items-center justify-between gap-1.5 sm:gap-2">
+            <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => setSidebarOpen((o) => !o)}
@@ -646,7 +646,7 @@ export default function Home() {
               <div className="w-8 h-8 rounded-full bg-gradient-to-tr from-blue-600 via-indigo-500 to-cyan-400 flex-shrink-0 flex items-center justify-center font-semibold text-sm text-white shadow-sm">
                 D
               </div>
-              <h1 className="font-medium text-sm sm:text-base tracking-tight truncate">
+              <h1 className="hidden sm:inline font-medium text-base tracking-tight whitespace-nowrap">
                 Divyanshu AI
               </h1>
             </div>
@@ -656,7 +656,7 @@ export default function Home() {
                 value={persona}
                 onChange={(e) => setPersona(e.target.value as Persona)}
                 title="AI Mode"
-                className={`px-2 sm:px-2.5 py-1.5 rounded-full text-xs font-medium ${bgSurface} border ${borderCol} focus:outline-none cursor-pointer max-w-[100px] sm:max-w-none`}
+                className={`px-2 sm:px-2.5 py-1.5 rounded-full text-xs font-medium ${bgSurface} border ${borderCol} focus:outline-none cursor-pointer`}
               >
                 {PERSONAS.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -671,14 +671,14 @@ export default function Home() {
                   setMode((m) => (m === "chat" ? "image" : "chat"))
                 }
                 title={mode === "image" ? "Switch to Chat Mode" : "Create Image"}
-                className={`flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-full text-xs sm:text-sm font-medium transition-all cursor-pointer ${
+                className={`flex items-center gap-1.5 px-2.5 sm:px-3.5 py-2 rounded-full text-xs sm:text-sm font-medium transition-all cursor-pointer ${
                   mode === "image"
                     ? "bg-blue-600 text-white shadow-sm"
                     : `${bgSurface} ${bgHover}`
                 }`}
               >
                 <svg
-                  className="w-4 h-4 sm:w-4 sm:h-4 shrink-0"
+                  className="w-4 h-4 shrink-0"
                   viewBox="0 0 24 24"
                   fill="none"
                   stroke="currentColor"
@@ -688,9 +688,7 @@ export default function Home() {
                   <circle cx="8.5" cy="8.5" r="1.5" />
                   <path d="m21 15-5-5L5 21" />
                 </svg>
-                <span className="text-xs font-medium">
-                  {mode === "image" ? "Image" : "Image"}
-                </span>
+                <span className="text-xs font-medium">Image</span>
               </button>
 
               {messages.length > 0 && (
