@@ -93,14 +93,13 @@ async function fetchLiveNews(query: string): Promise<string> {
   }
 }
 
+// Provider 1: Cloudflare Workers AI (FLUX.1 Schnell + FLUX.2 Klein 4B)
 async function generateWithCloudflare(
   accountId: string,
   apiToken: string,
   prompt: string
-): Promise<{ image?: string; error?: string }> {
-  const errors: string[] = [];
-
-  // 1. Primary: FLUX.1 Schnell (JSON payload with "steps")
+): Promise<string | null> {
+  // Primary: FLUX.1 Schnell
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const res = await fetch(
@@ -120,30 +119,25 @@ async function generateWithCloudflare(
         if (contentType.includes("application/json")) {
           const data = await res.json();
           if (data?.result?.image) {
-            return { image: `data:image/jpeg;base64,${data.result.image}` };
+            return `data:image/jpeg;base64,${data.result.image}`;
           }
         } else if (contentType.startsWith("image/")) {
           const buffer = await res.arrayBuffer();
-          const base64 = Buffer.from(buffer).toString("base64");
-          return { image: `data:${contentType};base64,${base64}` };
+          return `data:${contentType};base64,${Buffer.from(buffer).toString("base64")}`;
         }
       }
-
-      const errText = await res.text();
-      errors.push(`flux-1-schnell (${res.status}): ${errText.slice(0, 140)}`);
 
       if (res.status === 429 && attempt === 0) {
         await new Promise((r) => setTimeout(r, 1500));
         continue;
       }
       break;
-    } catch (err) {
-      errors.push(`flux-1-schnell: ${formatErrorMessage(err)}`);
+    } catch {
       break;
     }
   }
 
-  // 2. Backup: FLUX.2 Klein 4B (multipart/form-data payload)
+  // Backup Cloudflare model: FLUX.2 Klein 4B
   try {
     const form = new FormData();
     form.append("prompt", prompt);
@@ -154,9 +148,7 @@ async function generateWithCloudflare(
       `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/@cf/black-forest-labs/flux-2-klein-4b`,
       {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${apiToken}`,
-        },
+        headers: { Authorization: `Bearer ${apiToken}` },
         body: form,
       }
     );
@@ -166,22 +158,82 @@ async function generateWithCloudflare(
       if (contentType.includes("application/json")) {
         const data = await res.json();
         if (data?.result?.image) {
-          return { image: `data:image/jpeg;base64,${data.result.image}` };
+          return `data:image/jpeg;base64,${data.result.image}`;
         }
       } else if (contentType.startsWith("image/")) {
         const buffer = await res.arrayBuffer();
-        const base64 = Buffer.from(buffer).toString("base64");
-        return { image: `data:${contentType};base64,${base64}` };
+        return `data:${contentType};base64,${Buffer.from(buffer).toString("base64")}`;
       }
     }
-
-    const errText = await res.text();
-    errors.push(`flux-2-klein-4b (${res.status}): ${errText.slice(0, 140)}`);
-  } catch (err) {
-    errors.push(`flux-2-klein-4b: ${formatErrorMessage(err)}`);
+  } catch {
+    // Fall through to next provider
   }
 
-  return { error: errors.join(" | ") };
+  return null;
+}
+
+// Provider 2: Vercel AI Gateway (bfl/flux-2-flex — included in $5/month free tier)
+async function generateWithVercelGateway(
+  apiKey: string,
+  prompt: string
+): Promise<string | null> {
+  try {
+    const res = await fetch("https://ai-gateway.vercel.sh/v1/images/generations", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "bfl/flux-2-flex",
+        prompt,
+        response_format: "b64_json",
+      }),
+    });
+
+    if (!res.ok) return null;
+    const data = await res.json();
+    const first = data?.data?.[0];
+
+    if (first?.b64_json) {
+      return `data:image/png;base64,${first.b64_json}`;
+    }
+    if (first?.url) {
+      return first.url;
+    }
+  } catch {
+    // Fall through to next provider
+  }
+  return null;
+}
+
+// Provider 3: Hugging Face Inference (FLUX.1-schnell)
+async function generateWithHuggingFace(
+  hfToken: string,
+  prompt: string
+): Promise<string | null> {
+  try {
+    const res = await fetch(
+      "https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${hfToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ inputs: prompt }),
+      }
+    );
+
+    const contentType = res.headers.get("content-type") || "";
+    if (res.ok && contentType.startsWith("image/")) {
+      const buffer = await res.arrayBuffer();
+      return `data:${contentType};base64,${Buffer.from(buffer).toString("base64")}`;
+    }
+  } catch {
+    // Fall through to next provider
+  }
+  return null;
 }
 
 export async function POST(req: NextRequest) {
@@ -203,7 +255,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 1. IMAGE GENERATION MODE
+    // 1. IMAGE GENERATION MODE (Automatic Multi-Provider Fallback Chain)
     if (mode === "image") {
       const lastPrompt = messages[messages.length - 1]?.content?.trim();
       if (!lastPrompt) {
@@ -213,35 +265,54 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      // Option A: Cloudflare Workers AI (Primary — FLUX.1 Schnell + FLUX.2 Klein 4B backup)
+      // 1) Try Cloudflare Workers AI
       const cfAccountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
       const cfApiToken = process.env.CLOUDFLARE_API_TOKEN?.trim();
       if (cfAccountId && cfApiToken) {
-        const cfResult = await generateWithCloudflare(
+        const cfImage = await generateWithCloudflare(
           cfAccountId,
           cfApiToken,
           lastPrompt
         );
-        if (cfResult.image) {
+        if (cfImage) {
           return NextResponse.json({
             text: `Here is your generated image for: **${lastPrompt}**`,
-            image: cfResult.image,
+            image: cfImage,
           });
         }
-        return NextResponse.json(
-          {
-            error: `Image generation failed (${cfResult.error || "Cloudflare error"}).`,
-          },
-          { status: 500 }
-        );
       }
 
-      // Option B: Google Gemini Image Models (if billing is enabled on AI Studio)
+      // 2) Try Vercel AI Gateway
+      const gatewayKey =
+        process.env.AI_GATEWAY_API_KEY?.trim() ||
+        process.env.VERCEL_OIDC_TOKEN?.trim();
+      if (gatewayKey) {
+        const gwImage = await generateWithVercelGateway(gatewayKey, lastPrompt);
+        if (gwImage) {
+          return NextResponse.json({
+            text: `Here is your generated image for: **${lastPrompt}**`,
+            image: gwImage,
+          });
+        }
+      }
+
+      // 3) Try Hugging Face Inference
+      const hfToken = process.env.HF_TOKEN?.trim();
+      if (hfToken) {
+        const hfImage = await generateWithHuggingFace(hfToken, lastPrompt);
+        if (hfImage) {
+          return NextResponse.json({
+            text: `Here is your generated image for: **${lastPrompt}**`,
+            image: hfImage,
+          });
+        }
+      }
+
+      // 4) Try Google Gemini Image Models (if billing is enabled on AI Studio)
       const imageModels = [
         "gemini-3.1-flash-lite-image",
         "gemini-nano-banana-3",
       ];
-
       for (const modelName of imageModels) {
         try {
           const imgResponse = await ai.models.generateContent({
@@ -268,7 +339,7 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      // Option C: Pollinations.ai free fallback (only if Cloudflare keys aren't set)
+      // 5) Final Fallback: Pollinations.ai
       const seed = Math.floor(Math.random() * 1000000);
       const imageUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(
         lastPrompt
@@ -280,23 +351,22 @@ export async function POST(req: NextRequest) {
       });
 
       const contentType = imgRes.headers.get("content-type") || "";
-      if (!imgRes.ok || !contentType.startsWith("image/")) {
-        return NextResponse.json(
-          {
-            error:
-              "Free image generator is cooling down (1 image per 45 seconds). Please wait a moment and try again.",
-          },
-          { status: 429 }
-        );
+      if (imgRes.ok && contentType.startsWith("image/")) {
+        const arrayBuffer = await imgRes.arrayBuffer();
+        const base64 = Buffer.from(arrayBuffer).toString("base64");
+        return NextResponse.json({
+          text: `Here is your generated image for: **${lastPrompt}**`,
+          image: `data:${contentType};base64,${base64}`,
+        });
       }
 
-      const arrayBuffer = await imgRes.arrayBuffer();
-      const base64 = Buffer.from(arrayBuffer).toString("base64");
-
-      return NextResponse.json({
-        text: `Here is your generated image for: **${lastPrompt}**`,
-        image: `data:${contentType};base64,${base64}`,
-      });
+      return NextResponse.json(
+        {
+          error:
+            "All image generators are temporarily at their limit. Please wait a moment and try again.",
+        },
+        { status: 429 }
+      );
     }
 
     // 2. MULTIMODAL CHAT MODE (Text + Images + PDFs + Audio + Live News + Personas)
