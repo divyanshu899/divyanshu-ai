@@ -42,7 +42,7 @@ function extractDirectImagePrompt(
   const trimmed = text.trim();
   if (!trimmed) return null;
 
-  // Don't hijack PDF, document, diagram, table, or code requests
+  // Don't hijack PDF, document, table, or code requests
   if (
     /\b(pdf|doc|docx|ppt|csv|excel|table|flowchart|code|script|essay|summary)\b/i.test(
       trimmed
@@ -51,11 +51,19 @@ function extractDirectImagePrompt(
     return null;
   }
 
-  const match = trimmed.match(
+  // Matches: "generate image of a cow", "create a logo for...", "draw sunset"
+  const prefixMatch = trimmed.match(
     /^(?:please\s+)?(?:can\s+you\s+)?(?:generate|create|make|draw|render|paint|design)\s+(?:an?\s+|some\s+)?(?:ai\s+)?(?:image|picture|photo|illustration|artwork|wallpaper|logo|dp)(?:\s+(?:of|for|about))?\s+(.+)$/i
   );
+  if (prefixMatch?.[1]?.trim()) return prefixMatch[1].trim();
 
-  return match?.[1]?.trim() || null;
+  // Matches: "generate cow image", "make a cat photo", "create neon cyberpunk wallpaper"
+  const suffixMatch = trimmed.match(
+    /^(?:please\s+)?(?:can\s+you\s+)?(?:generate|create|make|draw|render|paint|design)\s+(?:an?\s+|some\s+)?(.+?)\s+(?:ai\s+)?(?:image|picture|photo|illustration|artwork|wallpaper|logo|dp)$/i
+  );
+  if (suffixMatch?.[1]?.trim()) return suffixMatch[1].trim();
+
+  return null;
 }
 
 function formatErrorMessage(error: unknown): string {
