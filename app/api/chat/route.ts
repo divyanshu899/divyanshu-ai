@@ -98,66 +98,90 @@ async function generateWithCloudflare(
   apiToken: string,
   prompt: string
 ): Promise<{ image?: string; error?: string }> {
-  const cfModels = [
-    {
-      id: "@cf/black-forest-labs/flux-1-schnell",
-      body: { prompt, num_steps: 4 },
-    },
-    {
-      id: "@cf/bytedance/stable-diffusion-xl-lightning",
-      body: { prompt },
-    },
-  ];
+  const errors: string[] = [];
 
-  let lastError = "Cloudflare image generation failed.";
-
-  for (const model of cfModels) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const res = await fetch(
-          `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/${model.id}`,
-          {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${apiToken}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify(model.body),
-          }
-        );
-
-        const contentType = res.headers.get("content-type") || "";
-
-        if (res.ok) {
-          if (contentType.includes("application/json")) {
-            const data = await res.json();
-            if (data?.result?.image) {
-              return { image: `data:image/jpeg;base64,${data.result.image}` };
-            }
-          } else if (contentType.startsWith("image/")) {
-            const buffer = await res.arrayBuffer();
-            const base64 = Buffer.from(buffer).toString("base64");
-            return { image: `data:${contentType};base64,${base64}` };
-          }
+  // 1. Primary: FLUX.1 Schnell (JSON payload with "steps")
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(
+        `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/@cf/black-forest-labs/flux-1-schnell`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${apiToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ prompt, steps: 4 }),
         }
+      );
 
-        // Handle rate-limit or temporary error
-        const errText = await res.text();
-        lastError = `Cloudflare (${res.status}): ${errText.slice(0, 160)}`;
-
-        if (res.status === 429 && attempt === 0) {
-          await new Promise((r) => setTimeout(r, 1500));
-          continue;
+      const contentType = res.headers.get("content-type") || "";
+      if (res.ok) {
+        if (contentType.includes("application/json")) {
+          const data = await res.json();
+          if (data?.result?.image) {
+            return { image: `data:image/jpeg;base64,${data.result.image}` };
+          }
+        } else if (contentType.startsWith("image/")) {
+          const buffer = await res.arrayBuffer();
+          const base64 = Buffer.from(buffer).toString("base64");
+          return { image: `data:${contentType};base64,${base64}` };
         }
-        break;
-      } catch (err) {
-        lastError = formatErrorMessage(err);
-        break;
       }
+
+      const errText = await res.text();
+      errors.push(`flux-1-schnell (${res.status}): ${errText.slice(0, 140)}`);
+
+      if (res.status === 429 && attempt === 0) {
+        await new Promise((r) => setTimeout(r, 1500));
+        continue;
+      }
+      break;
+    } catch (err) {
+      errors.push(`flux-1-schnell: ${formatErrorMessage(err)}`);
+      break;
     }
   }
 
-  return { error: lastError };
+  // 2. Backup: FLUX.2 Klein 4B (multipart/form-data payload)
+  try {
+    const form = new FormData();
+    form.append("prompt", prompt);
+    form.append("width", "1024");
+    form.append("height", "1024");
+
+    const res = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/@cf/black-forest-labs/flux-2-klein-4b`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiToken}`,
+        },
+        body: form,
+      }
+    );
+
+    const contentType = res.headers.get("content-type") || "";
+    if (res.ok) {
+      if (contentType.includes("application/json")) {
+        const data = await res.json();
+        if (data?.result?.image) {
+          return { image: `data:image/jpeg;base64,${data.result.image}` };
+        }
+      } else if (contentType.startsWith("image/")) {
+        const buffer = await res.arrayBuffer();
+        const base64 = Buffer.from(buffer).toString("base64");
+        return { image: `data:${contentType};base64,${base64}` };
+      }
+    }
+
+    const errText = await res.text();
+    errors.push(`flux-2-klein-4b (${res.status}): ${errText.slice(0, 140)}`);
+  } catch (err) {
+    errors.push(`flux-2-klein-4b: ${formatErrorMessage(err)}`);
+  }
+
+  return { error: errors.join(" | ") };
 }
 
 export async function POST(req: NextRequest) {
@@ -189,7 +213,7 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      // Option A: Cloudflare Workers AI (Primary — FLUX.1 Schnell + SDXL Lightning backup)
+      // Option A: Cloudflare Workers AI (Primary — FLUX.1 Schnell + FLUX.2 Klein 4B backup)
       const cfAccountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
       const cfApiToken = process.env.CLOUDFLARE_API_TOKEN?.trim();
       if (cfAccountId && cfApiToken) {
@@ -206,12 +230,9 @@ export async function POST(req: NextRequest) {
         }
         return NextResponse.json(
           {
-            error:
-              "Too many images generated at once—please wait 10–15 seconds and try again. (" +
-              (cfResult.error || "Cloudflare busy") +
-              ")",
+            error: `Image generation failed (${cfResult.error || "Cloudflare error"}).`,
           },
-          { status: 429 }
+          { status: 500 }
         );
       }
 
