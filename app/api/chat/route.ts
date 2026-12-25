@@ -4,8 +4,8 @@ import { NextRequest, NextResponse } from "next/server";
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
 interface Attachment {
-  mimeType: string; // e.g. "image/png", "application/pdf", "audio/mp3"
-  data: string; // Base64 string WITHOUT the "data:...;base64," prefix
+  mimeType: string;
+  data: string;
   name?: string;
 }
 
@@ -15,10 +15,23 @@ interface IncomingMessage {
   attachments?: Attachment[];
 }
 
+function formatErrorMessage(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error || "Something went wrong");
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed?.error?.message) return parsed.error.message;
+  } catch {
+    // Not JSON, return raw string
+  }
+  return raw;
+}
+
 export async function POST(req: NextRequest) {
   try {
-    const { messages, mode }: { messages: IncomingMessage[]; mode?: "chat" | "image" } =
-      await req.json();
+    const {
+      messages,
+      mode,
+    }: { messages: IncomingMessage[]; mode?: "chat" | "image" } = await req.json();
 
     if (!messages || !Array.isArray(messages) || messages.length === 0) {
       return NextResponse.json(
@@ -27,45 +40,72 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 1. IMAGE GENERATION MODE
+    // 1. IMAGE GENERATION MODE (AI Studio compatible via generateContent)
     if (mode === "image") {
       const lastPrompt = messages[messages.length - 1]?.content?.trim();
       if (!lastPrompt) {
         return NextResponse.json(
-          { error: "Please provide a prompt to generate an image." },
+          { error: "Please describe the image you want to create." },
           { status: 400 }
         );
       }
 
-      const imgResponse = await ai.models.generateImages({
-        model: "imagen-3.0-generate-002",
-        prompt: lastPrompt,
-        config: {
-          numberOfImages: 1,
-          outputMimeType: "image/jpeg",
-          aspectRatio: "1:1",
-        },
-      });
+      const imageModels = [
+        "gemini-2.5-flash-image",
+        "gemini-2.0-flash-exp-image-generation",
+      ];
 
-      const base64Image = imgResponse.generatedImages?.[0]?.image?.imageBytes;
-      if (!base64Image) {
-        return NextResponse.json(
-          { error: "Could not generate an image for that prompt." },
-          { status: 500 }
-        );
+      let lastErr: unknown = null;
+
+      for (const modelName of imageModels) {
+        try {
+          const imgResponse = await ai.models.generateContent({
+            model: modelName,
+            contents: lastPrompt,
+            config: {
+              responseModalities: ["TEXT", "IMAGE"],
+            },
+          });
+
+          const parts = imgResponse.candidates?.[0]?.content?.parts ?? [];
+          const imagePart = parts.find(
+            (p: { inlineData?: { data?: string; mimeType?: string } }) =>
+              p.inlineData?.data
+          );
+          const textPart = parts.find(
+            (p: { text?: string }) => typeof p.text === "string"
+          );
+
+          if (imagePart?.inlineData?.data) {
+            const mimeType = imagePart.inlineData.mimeType || "image/png";
+            return NextResponse.json({
+              text:
+                textPart?.text?.trim() ||
+                `Generated image for: **${lastPrompt}**`,
+              image: `data:${mimeType};base64,${imagePart.inlineData.data}`,
+            });
+          }
+        } catch (err) {
+          lastErr = err;
+        }
       }
 
-      return NextResponse.json({
-        text: `Here is the generated image for: **${lastPrompt}**`,
-        image: `data:image/jpeg;base64,${base64Image}`,
-      });
+      return NextResponse.json(
+        {
+          error:
+            formatErrorMessage(lastErr) ||
+            "Image generation is not enabled on this API key tier right now.",
+        },
+        { status: 500 }
+      );
     }
 
-    // 2. MULTIMODAL CHAT MODE (Text + Files + Images + Audio)
+    // 2. MULTIMODAL CHAT MODE (Text + Images + PDFs + Audio)
     const contents = messages.map((m) => {
-      const parts: any[] = [];
+      const parts: Array<
+        { text: string } | { inlineData: { mimeType: string; data: string } }
+      > = [];
 
-      // Attach any uploaded files or audio recordings
       if (m.attachments && Array.isArray(m.attachments)) {
         for (const file of m.attachments) {
           if (file.data && file.mimeType) {
@@ -79,7 +119,6 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      // Add text content (even if empty, provide a fallback prompt when files/audio are sent)
       if (m.content && m.content.trim().length > 0) {
         parts.push({ text: m.content });
       } else if (parts.length > 0) {
@@ -92,11 +131,10 @@ export async function POST(req: NextRequest) {
       };
     });
 
-    // Helper with 1 automatic retry for temporary 503 demand spikes
     const generateWithRetry = async () => {
       try {
         return await ai.models.generateContent({
-          model: "gemini-2.5-flash",
+          model: "gemini-3.5-flash-lite",
           contents,
           config: {
             systemInstruction:
@@ -104,11 +142,12 @@ export async function POST(req: NextRequest) {
             temperature: 0.7,
           },
         });
-      } catch (err: any) {
-        if (err?.status === 503 || err?.message?.includes("503")) {
+      } catch (err: unknown) {
+        const msg = formatErrorMessage(err);
+        if (msg.includes("503") || msg.toLowerCase().includes("overloaded")) {
           await new Promise((r) => setTimeout(r, 1500));
           return await ai.models.generateContent({
-            model: "gemini-2.5-flash",
+            model: "gemini-3.5-flash-lite",
             contents,
             config: {
               systemInstruction:
@@ -122,16 +161,12 @@ export async function POST(req: NextRequest) {
     };
 
     const response = await generateWithRetry();
-
-    return NextResponse.json({ text: response.text });
-  } catch (error: any) {
+    return NextResponse.json({ text: response.text || "No response generated." });
+  } catch (error: unknown) {
     console.error("Gemini API Error:", error);
-    const status = error?.status === 503 ? 503 : 500;
-    const message =
-      status === 503
-        ? "Divyanshu AI is experiencing high traffic right now. Please try again in a few seconds."
-        : error?.message || "Failed to generate response";
-
-    return NextResponse.json({ error: message }, { status });
+    return NextResponse.json(
+      { error: formatErrorMessage(error) },
+      { status: 500 }
+    );
   }
 }
