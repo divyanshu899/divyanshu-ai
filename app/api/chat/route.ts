@@ -24,9 +24,60 @@ function formatErrorMessage(error: unknown): string {
     const parsed = JSON.parse(raw);
     if (parsed?.error?.message) return parsed.error.message;
   } catch {
-    // Not JSON, return raw string
+    // Not JSON
   }
   return raw;
+}
+
+async function fetchLiveNews(query: string): Promise<string> {
+  try {
+    const cleaned = query.trim();
+    const isGeneralNews =
+      /^(today'?s?\s+news|latest\s+news|news|top\s+headlines|headlines|india\s+news|what'?s?\s+the\s+news)/i.test(
+        cleaned
+      ) || cleaned.length < 18;
+
+    const url = isGeneralNews
+      ? "https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en"
+      : `https://news.google.com/rss/search?q=${encodeURIComponent(
+          cleaned
+        )}&hl=en-IN&gl=IN&ceid=IN:en`;
+
+    const res = await fetch(url, {
+      headers: { "User-Agent": "Mozilla/5.0" },
+      cache: "no-store",
+    });
+    if (!res.ok) return "";
+
+    const xml = await res.text();
+    const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].slice(0, 8);
+
+    const headlines = items
+      .map((match, idx) => {
+        const block = match[1];
+        const title =
+          block
+            .match(
+              /<title><!\[CDATA\[([\s\S]*?)\]\]><\/title>|<title>([\s\S]*?)<\/title>/
+            )
+            ?.slice(1)
+            .find(Boolean)
+            ?.replace(/&amp;/g, "&")
+            ?.replace(/&quot;/g, '"')
+            ?.replace(/&#39;/g, "'")
+            ?.trim() || "";
+        const pubDate =
+          block.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1]?.trim() || "";
+        return title
+          ? `${idx + 1}. ${title}${pubDate ? ` (${pubDate})` : ""}`
+          : "";
+      })
+      .filter(Boolean);
+
+    return headlines.join("\n");
+  } catch {
+    return "";
+  }
 }
 
 export async function POST(req: NextRequest) {
@@ -54,7 +105,7 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      // Try Google's current image models first (works automatically if billing is enabled)
+      // Try Google's image models first (works automatically if billing is enabled)
       const imageModels = [
         "gemini-3.1-flash-lite-image",
         "gemini-nano-banana-3",
@@ -89,23 +140,65 @@ export async function POST(req: NextRequest) {
             });
           }
         } catch {
-          // Continue to next model / free fallback
+          // Continue to free fallback
         }
       }
 
-      // Free fallback (no API key required) when Gemini API is on the free tier
+      // Free fallback: fetch on the server and return base64 so Pollinations never opens in a new tab
       const seed = Math.floor(Math.random() * 1000000);
       const imageUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(
         lastPrompt
       )}?width=768&height=768&seed=${seed}&nologo=true`;
 
+      const imgRes = await fetch(imageUrl, {
+        headers: { "User-Agent": "Mozilla/5.0" },
+        cache: "no-store",
+      });
+
+      const contentType = imgRes.headers.get("content-type") || "";
+
+      if (!imgRes.ok || !contentType.startsWith("image/")) {
+        return NextResponse.json(
+          {
+            error:
+              "Free image generator is cooling down (1 image per 45 seconds). Please wait a few seconds and try again.",
+          },
+          { status: 429 }
+        );
+      }
+
+      const arrayBuffer = await imgRes.arrayBuffer();
+      const base64 = Buffer.from(arrayBuffer).toString("base64");
+
       return NextResponse.json({
         text: `Here is your generated image for: **${lastPrompt}**`,
-        image: imageUrl,
+        image: `data:${contentType};base64,${base64}`,
       });
     }
 
-    // 2. MULTIMODAL CHAT MODE (Text + Images + PDFs + Audio + Live Web Search)
+    // 2. MULTIMODAL CHAT MODE (Text + Images + PDFs + Audio + Live News)
+    const lastUserText = messages[messages.length - 1]?.content?.trim() || "";
+    const needsNews =
+      /\b(news|headline|headlines|today|latest|current|breaking|happening|update|updates)\b/i.test(
+        lastUserText
+      );
+
+    const liveNews = needsNews ? await fetchLiveNews(lastUserText) : "";
+
+    const todayStr = new Date().toLocaleDateString("en-IN", {
+      weekday: "long",
+      year: "numeric",
+      month: "long",
+      day: "numeric",
+      timeZone: "Asia/Kolkata",
+    });
+
+    let systemInstruction = `You are Divyanshu AI, a brilliant, helpful, and concise personal AI assistant. Today's date is ${todayStr}.`;
+
+    if (liveNews) {
+      systemInstruction += `\n\nBelow are today's live news headlines fetched from Google News. Summarize them clearly in bullet points to answer the user's request:\n${liveNews}`;
+    }
+
     const contents = messages.map((m) => {
       const parts: Array<
         { text: string } | { inlineData: { mimeType: string; data: string } }
@@ -136,37 +229,18 @@ export async function POST(req: NextRequest) {
       };
     });
 
-    const systemInstruction =
-      "You are Divyanshu AI, a brilliant, helpful, and concise personal AI assistant.";
+    const response = await ai.models.generateContent({
+      model: "gemini-3.5-flash-lite",
+      contents,
+      config: {
+        systemInstruction,
+        temperature: 0.7,
+      },
+    });
 
-    const generateResponse = async () => {
-      try {
-        // First try with Google Search enabled for real-time news & info
-        return await ai.models.generateContent({
-          model: "gemini-3.5-flash-lite",
-          contents,
-          config: {
-            systemInstruction,
-            temperature: 0.7,
-            tools: [{ googleSearch: {} }],
-          },
-        });
-      } catch {
-        // Fallback without search tool (handles audio/file edge cases or temporary spikes)
-        await new Promise((r) => setTimeout(r, 800));
-        return await ai.models.generateContent({
-          model: "gemini-3.5-flash-lite",
-          contents,
-          config: {
-            systemInstruction,
-            temperature: 0.7,
-          },
-        });
-      }
-    };
-
-    const response = await generateResponse();
-    return NextResponse.json({ text: response.text || "No response generated." });
+    return NextResponse.json({
+      text: response.text || "No response generated.",
+    });
   } catch (error: unknown) {
     console.error("Gemini API Error:", error);
     return NextResponse.json(
