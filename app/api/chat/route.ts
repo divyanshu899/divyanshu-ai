@@ -3,6 +3,12 @@ import { NextRequest, NextResponse } from "next/server";
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
+const DAILY_FAST_IMAGE_LIMIT = 5;
+const IMAGE_COOKIE_NAME = "divyanshu_img_usage";
+
+const DAILY_CHAT_LIMIT = 60;
+const CHAT_COOKIE_NAME = "divyanshu_chat_usage";
+
 interface Attachment {
   mimeType: string;
   data: string;
@@ -40,6 +46,39 @@ function formatErrorMessage(error: unknown): string {
     // Not JSON
   }
   return raw;
+}
+
+function getTodayIST(): string {
+  return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+}
+
+function getDailyCount(
+  req: NextRequest,
+  cookieName: string
+): { today: string; count: number } {
+  const today = getTodayIST();
+  const raw = req.cookies.get(cookieName)?.value || "";
+  const [savedDate, savedCount] = raw.split(":");
+  if (savedDate === today) {
+    const parsed = parseInt(savedCount || "0", 10);
+    return { today, count: Number.isNaN(parsed) ? 0 : parsed };
+  }
+  return { today, count: 0 };
+}
+
+function attachDailyCookie(
+  res: NextResponse,
+  cookieName: string,
+  today: string,
+  newCount: number
+): NextResponse {
+  res.cookies.set(cookieName, `${today}:${newCount}`, {
+    httpOnly: true,
+    sameSite: "lax",
+    maxAge: 60 * 60 * 24,
+    path: "/",
+  });
+  return res;
 }
 
 async function fetchLiveNews(query: string): Promise<string> {
@@ -99,7 +138,6 @@ async function generateWithCloudflare(
   apiToken: string,
   prompt: string
 ): Promise<string | null> {
-  // Primary: FLUX.1 Schnell
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const res = await fetch(
@@ -137,7 +175,6 @@ async function generateWithCloudflare(
     }
   }
 
-  // Backup Cloudflare model: FLUX.2 Klein 4B
   try {
     const form = new FormData();
     form.append("prompt", prompt);
@@ -166,13 +203,13 @@ async function generateWithCloudflare(
       }
     }
   } catch {
-    // Fall through to next provider
+    // Fall through
   }
 
   return null;
 }
 
-// Provider 2: Vercel AI Gateway (bfl/flux-2-flex — included in $5/month free tier)
+// Provider 2: Vercel AI Gateway (bfl/flux-2-flex)
 async function generateWithVercelGateway(
   apiKey: string,
   prompt: string
@@ -195,14 +232,10 @@ async function generateWithVercelGateway(
     const data = await res.json();
     const first = data?.data?.[0];
 
-    if (first?.b64_json) {
-      return `data:image/png;base64,${first.b64_json}`;
-    }
-    if (first?.url) {
-      return first.url;
-    }
+    if (first?.b64_json) return `data:image/png;base64,${first.b64_json}`;
+    if (first?.url) return first.url;
   } catch {
-    // Fall through to next provider
+    // Fall through
   }
   return null;
 }
@@ -231,7 +264,7 @@ async function generateWithHuggingFace(
       return `data:${contentType};base64,${Buffer.from(buffer).toString("base64")}`;
     }
   } catch {
-    // Fall through to next provider
+    // Fall through
   }
   return null;
 }
@@ -255,7 +288,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 1. IMAGE GENERATION MODE (Automatic Multi-Provider Fallback Chain)
+    // 1. IMAGE GENERATION MODE (5 Fast Images/Day -> Pollinations Backup)
     if (mode === "image") {
       const lastPrompt = messages[messages.length - 1]?.content?.trim();
       if (!lastPrompt) {
@@ -265,81 +298,58 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      // 1) Try Cloudflare Workers AI
-      const cfAccountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
-      const cfApiToken = process.env.CLOUDFLARE_API_TOKEN?.trim();
-      if (cfAccountId && cfApiToken) {
-        const cfImage = await generateWithCloudflare(
-          cfAccountId,
-          cfApiToken,
-          lastPrompt
-        );
-        if (cfImage) {
-          return NextResponse.json({
-            text: `Here is your generated image for: **${lastPrompt}**`,
-            image: cfImage,
-          });
-        }
-      }
+      const { today, count } = getDailyCount(req, IMAGE_COOKIE_NAME);
+      const fastLimitReached = count >= DAILY_FAST_IMAGE_LIMIT;
 
-      // 2) Try Vercel AI Gateway
-      const gatewayKey =
-        process.env.AI_GATEWAY_API_KEY?.trim() ||
-        process.env.VERCEL_OIDC_TOKEN?.trim();
-      if (gatewayKey) {
-        const gwImage = await generateWithVercelGateway(gatewayKey, lastPrompt);
-        if (gwImage) {
-          return NextResponse.json({
-            text: `Here is your generated image for: **${lastPrompt}**`,
-            image: gwImage,
-          });
-        }
-      }
+      if (!fastLimitReached) {
+        let fastImage: string | null = null;
 
-      // 3) Try Hugging Face Inference
-      const hfToken = process.env.HF_TOKEN?.trim();
-      if (hfToken) {
-        const hfImage = await generateWithHuggingFace(hfToken, lastPrompt);
-        if (hfImage) {
-          return NextResponse.json({
-            text: `Here is your generated image for: **${lastPrompt}**`,
-            image: hfImage,
-          });
-        }
-      }
-
-      // 4) Try Google Gemini Image Models (if billing is enabled on AI Studio)
-      const imageModels = [
-        "gemini-3.1-flash-lite-image",
-        "gemini-nano-banana-3",
-      ];
-      for (const modelName of imageModels) {
-        try {
-          const imgResponse = await ai.models.generateContent({
-            model: modelName,
-            contents: lastPrompt,
-            config: { responseModalities: ["TEXT", "IMAGE"] },
-          });
-
-          const parts = imgResponse.candidates?.[0]?.content?.parts ?? [];
-          const imagePart = parts.find(
-            (p: { inlineData?: { data?: string; mimeType?: string } }) =>
-              p.inlineData?.data
+        // 1) Try Cloudflare Workers AI
+        const cfAccountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
+        const cfApiToken = process.env.CLOUDFLARE_API_TOKEN?.trim();
+        if (cfAccountId && cfApiToken) {
+          fastImage = await generateWithCloudflare(
+            cfAccountId,
+            cfApiToken,
+            lastPrompt
           );
+        }
 
-          if (imagePart?.inlineData?.data) {
-            const mimeType = imagePart.inlineData.mimeType || "image/png";
-            return NextResponse.json({
-              text: `Here is your generated image for: **${lastPrompt}**`,
-              image: `data:${mimeType};base64,${imagePart.inlineData.data}`,
-            });
+        // 2) Try Vercel AI Gateway
+        if (!fastImage) {
+          const gatewayKey =
+            process.env.AI_GATEWAY_API_KEY?.trim() ||
+            process.env.VERCEL_OIDC_TOKEN?.trim();
+          if (gatewayKey) {
+            fastImage = await generateWithVercelGateway(gatewayKey, lastPrompt);
           }
-        } catch {
-          // Fall through to Pollinations
+        }
+
+        // 3) Try Hugging Face Inference
+        if (!fastImage) {
+          const hfToken = process.env.HF_TOKEN?.trim();
+          if (hfToken) {
+            fastImage = await generateWithHuggingFace(hfToken, lastPrompt);
+          }
+        }
+
+        if (fastImage) {
+          const newCount = count + 1;
+          const remaining = DAILY_FAST_IMAGE_LIMIT - newCount;
+          const statusNote =
+            remaining > 0
+              ? `\n\n*(Fast images left today: ${remaining}/${DAILY_FAST_IMAGE_LIMIT})*`
+              : `\n\n*(You've used all ${DAILY_FAST_IMAGE_LIMIT} fast images for today. Next images will use the free backup generator—please wait ~45 seconds between images.)*`;
+
+          const res = NextResponse.json({
+            text: `Here is your generated image for: **${lastPrompt}**${statusNote}`,
+            image: fastImage,
+          });
+          return attachDailyCookie(res, IMAGE_COOKIE_NAME, today, newCount);
         }
       }
 
-      // 5) Final Fallback: Pollinations.ai
+      // Backup Provider: Pollinations.ai
       const seed = Math.floor(Math.random() * 1000000);
       const imageUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(
         lastPrompt
@@ -354,22 +364,41 @@ export async function POST(req: NextRequest) {
       if (imgRes.ok && contentType.startsWith("image/")) {
         const arrayBuffer = await imgRes.arrayBuffer();
         const base64 = Buffer.from(arrayBuffer).toString("base64");
+        const backupNote = fastLimitReached
+          ? `\n\n*(Daily limit of ${DAILY_FAST_IMAGE_LIMIT} fast images reached. Generated via free backup—please wait ~45 seconds before creating another image.)*`
+          : "";
+
         return NextResponse.json({
-          text: `Here is your generated image for: **${lastPrompt}**`,
+          text: `Here is your generated image for: **${lastPrompt}**${backupNote}`,
           image: `data:${contentType};base64,${base64}`,
         });
       }
 
       return NextResponse.json(
         {
-          error:
-            "All image generators are temporarily at their limit. Please wait a moment and try again.",
+          error: fastLimitReached
+            ? `You've reached your daily limit of ${DAILY_FAST_IMAGE_LIMIT} fast images. The free backup generator is cooling down—please wait ~45 seconds and try again.`
+            : "Image generator is temporarily busy. Please wait ~45 seconds and try again.",
         },
         { status: 429 }
       );
     }
 
-    // 2. MULTIMODAL CHAT MODE (Text + Images + PDFs + Audio + Live News + Personas)
+    // 2. MULTIMODAL CHAT MODE (60 Messages/Day per User)
+    const { today: chatToday, count: chatCount } = getDailyCount(
+      req,
+      CHAT_COOKIE_NAME
+    );
+
+    if (chatCount >= DAILY_CHAT_LIMIT) {
+      return NextResponse.json(
+        {
+          error: `You've reached today's chat limit (${DAILY_CHAT_LIMIT} messages/day). Your limit resets automatically tomorrow at midnight IST.`,
+        },
+        { status: 429 }
+      );
+    }
+
     const lastUserText = messages[messages.length - 1]?.content?.trim() || "";
     const needsNews =
       /\b(news|headline|headlines|today|latest|current|breaking|happening|update|updates)\b/i.test(
@@ -429,9 +458,11 @@ export async function POST(req: NextRequest) {
       },
     });
 
-    return NextResponse.json({
+    const newChatCount = chatCount + 1;
+    const res = NextResponse.json({
       text: response.text || "No response generated.",
     });
+    return attachDailyCookie(res, CHAT_COOKIE_NAME, chatToday, newChatCount);
   } catch (error: unknown) {
     console.error("Gemini API Error:", error);
     return NextResponse.json(
