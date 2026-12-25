@@ -34,6 +34,30 @@ const PERSONA_PROMPTS: Record<Persona, string> = {
     "You are Divyanshu AI in Writer mode. Craft clear, polished, engaging essays, emails, summaries, and social posts tailored to the user's tone.",
 };
 
+function extractDirectImagePrompt(
+  text: string,
+  hasAttachments: boolean
+): string | null {
+  if (hasAttachments) return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+
+  // Don't hijack PDF, document, diagram, table, or code requests
+  if (
+    /\b(pdf|doc|docx|ppt|csv|excel|table|flowchart|code|script|essay|summary)\b/i.test(
+      trimmed
+    )
+  ) {
+    return null;
+  }
+
+  const match = trimmed.match(
+    /^(?:please\s+)?(?:can\s+you\s+)?(?:generate|create|make|draw|render|paint|design)\s+(?:an?\s+|some\s+)?(?:ai\s+)?(?:image|picture|photo|illustration|artwork|wallpaper|logo|dp)(?:\s+(?:of|for|about))?\s+(.+)$/i
+  );
+
+  return match?.[1]?.trim() || null;
+}
+
 function formatErrorMessage(error: unknown): string {
   const raw =
     error instanceof Error
@@ -215,18 +239,21 @@ async function generateWithVercelGateway(
   prompt: string
 ): Promise<string | null> {
   try {
-    const res = await fetch("https://ai-gateway.vercel.sh/v1/images/generations", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: "bfl/flux-2-flex",
-        prompt,
-        response_format: "b64_json",
-      }),
-    });
+    const res = await fetch(
+      "https://ai-gateway.vercel.sh/v1/images/generations",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "bfl/flux-2-flex",
+          prompt,
+          response_format: "b64_json",
+        }),
+      }
+    );
 
     if (!res.ok) return null;
     const data = await res.json();
@@ -288,9 +315,21 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const lastMsg = messages[messages.length - 1];
+    const lastUserText = lastMsg?.content?.trim() || "";
+    const hasAttachments = Boolean(
+      lastMsg?.attachments && lastMsg.attachments.length > 0
+    );
+    const detectedImagePrompt =
+      mode !== "image"
+        ? extractDirectImagePrompt(lastUserText, hasAttachments)
+        : null;
+    const effectiveMode: "chat" | "image" =
+      mode === "image" || detectedImagePrompt ? "image" : "chat";
+
     // 1. IMAGE GENERATION MODE (5 Fast Images/Day -> Pollinations Backup)
-    if (mode === "image") {
-      const lastPrompt = messages[messages.length - 1]?.content?.trim();
+    if (effectiveMode === "image") {
+      const lastPrompt = detectedImagePrompt || lastUserText;
       if (!lastPrompt) {
         return NextResponse.json(
           { error: "Please describe the image you want to create." },
@@ -399,7 +438,6 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const lastUserText = messages[messages.length - 1]?.content?.trim() || "";
     const needsNews =
       /\b(news|headline|headlines|today|latest|current|breaking|happening|update|updates)\b/i.test(
         lastUserText
