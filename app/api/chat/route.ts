@@ -93,6 +93,73 @@ async function fetchLiveNews(query: string): Promise<string> {
   }
 }
 
+async function generateWithCloudflare(
+  accountId: string,
+  apiToken: string,
+  prompt: string
+): Promise<{ image?: string; error?: string }> {
+  const cfModels = [
+    {
+      id: "@cf/black-forest-labs/flux-1-schnell",
+      body: { prompt, num_steps: 4 },
+    },
+    {
+      id: "@cf/bytedance/stable-diffusion-xl-lightning",
+      body: { prompt },
+    },
+  ];
+
+  let lastError = "Cloudflare image generation failed.";
+
+  for (const model of cfModels) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetch(
+          `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/${model.id}`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${apiToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify(model.body),
+          }
+        );
+
+        const contentType = res.headers.get("content-type") || "";
+
+        if (res.ok) {
+          if (contentType.includes("application/json")) {
+            const data = await res.json();
+            if (data?.result?.image) {
+              return { image: `data:image/jpeg;base64,${data.result.image}` };
+            }
+          } else if (contentType.startsWith("image/")) {
+            const buffer = await res.arrayBuffer();
+            const base64 = Buffer.from(buffer).toString("base64");
+            return { image: `data:${contentType};base64,${base64}` };
+          }
+        }
+
+        // Handle rate-limit or temporary error
+        const errText = await res.text();
+        lastError = `Cloudflare (${res.status}): ${errText.slice(0, 160)}`;
+
+        if (res.status === 429 && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 1500));
+          continue;
+        }
+        break;
+      } catch (err) {
+        lastError = formatErrorMessage(err);
+        break;
+      }
+    }
+  }
+
+  return { error: lastError };
+}
+
 export async function POST(req: NextRequest) {
   try {
     const {
@@ -122,35 +189,30 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      // Option A: Cloudflare Workers AI (Free 10,000 Neurons/day, fast, no watermark)
-      const cfAccountId = process.env.CLOUDFLARE_ACCOUNT_ID;
-      const cfApiToken = process.env.CLOUDFLARE_API_TOKEN;
+      // Option A: Cloudflare Workers AI (Primary — FLUX.1 Schnell + SDXL Lightning backup)
+      const cfAccountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
+      const cfApiToken = process.env.CLOUDFLARE_API_TOKEN?.trim();
       if (cfAccountId && cfApiToken) {
-        try {
-          const cfRes = await fetch(
-            `https://api.cloudflare.com/client/v4/accounts/${cfAccountId}/ai/run/@cf/black-forest-labs/flux-1-schnell`,
-            {
-              method: "POST",
-              headers: {
-                Authorization: `Bearer ${cfApiToken}`,
-                "Content-Type": "application/json",
-              },
-              body: JSON.stringify({ prompt: lastPrompt, num_steps: 4 }),
-            }
-          );
-
-          if (cfRes.ok) {
-            const cfData = await cfRes.json();
-            if (cfData?.result?.image) {
-              return NextResponse.json({
-                text: `Here is your generated image for: **${lastPrompt}**`,
-                image: `data:image/jpeg;base64,${cfData.result.image}`,
-              });
-            }
-          }
-        } catch {
-          // Fall through to next provider
+        const cfResult = await generateWithCloudflare(
+          cfAccountId,
+          cfApiToken,
+          lastPrompt
+        );
+        if (cfResult.image) {
+          return NextResponse.json({
+            text: `Here is your generated image for: **${lastPrompt}**`,
+            image: cfResult.image,
+          });
         }
+        return NextResponse.json(
+          {
+            error:
+              "Too many images generated at once—please wait 10–15 seconds and try again. (" +
+              (cfResult.error || "Cloudflare busy") +
+              ")",
+          },
+          { status: 429 }
+        );
       }
 
       // Option B: Google Gemini Image Models (if billing is enabled on AI Studio)
@@ -181,11 +243,11 @@ export async function POST(req: NextRequest) {
             });
           }
         } catch {
-          // Fall through to free fallback
+          // Fall through to Pollinations
         }
       }
 
-      // Option C: Pollinations.ai free server-side fallback
+      // Option C: Pollinations.ai free fallback (only if Cloudflare keys aren't set)
       const seed = Math.floor(Math.random() * 1000000);
       const imageUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(
         lastPrompt
@@ -201,7 +263,7 @@ export async function POST(req: NextRequest) {
         return NextResponse.json(
           {
             error:
-              "Free image generator is cooling down (1 image per 45 seconds). Wait a moment and try again, or add free Cloudflare Workers AI keys for ~100+ fast images/day.",
+              "Free image generator is cooling down (1 image per 45 seconds). Please wait a moment and try again.",
           },
           { status: 429 }
         );
