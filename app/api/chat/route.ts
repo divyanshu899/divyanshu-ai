@@ -15,6 +15,19 @@ interface IncomingMessage {
   attachments?: Attachment[];
 }
 
+type Persona = "general" | "tutor" | "coder" | "writer";
+
+const PERSONA_PROMPTS: Record<Persona, string> = {
+  general:
+    "You are Divyanshu AI, a brilliant, helpful, and concise personal AI assistant.",
+  tutor:
+    "You are Divyanshu AI in Study Tutor mode. Explain concepts step-by-step in simple language, use bullet points and examples, and add 2 quick practice questions at the end when helpful.",
+  coder:
+    "You are Divyanshu AI in Coder mode. Provide clean, well-commented, production-ready code with brief explanations and highlight potential edge cases.",
+  writer:
+    "You are Divyanshu AI in Writer mode. Craft clear, polished, engaging essays, emails, summaries, and social posts tailored to the user's tone.",
+};
+
 function formatErrorMessage(error: unknown): string {
   const raw =
     error instanceof Error
@@ -69,43 +82,20 @@ async function fetchLiveNews(query: string): Promise<string> {
         const pubDate =
           block.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1]?.trim() || "";
         return title
-          ? `${idx + 1}. ${title}${pubDate ? ` (${pubDate})` : ""}`
-          : "";
-      })
-      .filter(Boolean);
-
-    return headlines.join("\n");
-  } catch {
-    return "";
-  }
-}
-
-export async function POST(req: NextRequest) {
-  try {
-    const {
-      messages,
-      mode,
-    }: { messages: IncomingMessage[]; mode?: "chat" | "image" } =
-      await req.json();
-
-    if (!messages || !Array.isArray(messages) || messages.length === 0) {
-      return NextResponse.json(
-        { error: "Messages array is required" },
-        { status: 400 }
-      );
-    }
-
-    // 1. IMAGE GENERATION MODE
-    if (mode === "image") {
-      const lastPrompt = messages[messages.length - 1]?.content?.trim();
-      if (!lastPrompt) {
-        return NextResponse.json(
-          { error: "Please describe the image you want to create." },
-          { status: 400 }
-        );
+          ? `${idx + 1}.${title}${pubDate ? ` (${pubDate})` : ""}` : ""; }) .filter(Boolean);  return headlines.join("\n"); } catch { return ""; } }  export async function POST(req: NextRequest) { try { const { messages, mode, persona = "general", }: { messages: IncomingMessage[]; mode?: "chat" \vert{} "image"; persona?: Persona; } = await req.json();  if (!messages \vert{}\vert{} !Array.isArray(messages) \vert{}\vert{} messages.length === 0) { return NextResponse.json( { error: "Messages array is required" }, { status: 400 } ); }  // 1. IMAGE GENERATION MODE if (mode === "image") { const lastPrompt = messages[messages.length - 1]?.content?.trim(); if (!lastPrompt) { return NextResponse.json( { error: "Please describe the image you want to create." }, { status: 400 } ); }  // Option A: Cloudflare Workers AI (Free 10,000 Neurons/day, fast, no watermark) const cfAccountId = process.env.CLOUDFLARE_ACCOUNT_ID; const cfApiToken = process.env.CLOUDFLARE_API_TOKEN; if (cfAccountId && cfApiToken) { try { const cfRes = await fetch( `https://api.cloudflare.com/client/v4/accounts/${cfAccountId}/ai/run/@cf/black-forest-labs/flux-1-schnell`,
+            {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${cfApiToken}`, "Content-Type": "application/json", }, body: JSON.stringify({ prompt: lastPrompt, num_steps: 4 }), } );  if (cfRes.ok) { const cfData = await cfRes.json(); if (cfData?.result?.image) { return NextResponse.json({ text: `Here is your generated image for: **${lastPrompt}**`, image: `data:image/jpeg;base64,${cfData.result.image}`,
+              });
+            }
+          }
+        } catch {
+          // Fall through to next provider
+        }
       }
 
-      // Try Google's image models first (works automatically if billing is enabled)
+      // Option B: Google Gemini Image Models (if billing is enabled on AI Studio)
       const imageModels = [
         "gemini-3.1-flash-lite-image",
         "gemini-nano-banana-3",
@@ -116,9 +106,7 @@ export async function POST(req: NextRequest) {
           const imgResponse = await ai.models.generateContent({
             model: modelName,
             contents: lastPrompt,
-            config: {
-              responseModalities: ["TEXT", "IMAGE"],
-            },
+            config: { responseModalities: ["TEXT", "IMAGE"] },
           });
 
           const parts = imgResponse.candidates?.[0]?.content?.parts ?? [];
@@ -126,29 +114,22 @@ export async function POST(req: NextRequest) {
             (p: { inlineData?: { data?: string; mimeType?: string } }) =>
               p.inlineData?.data
           );
-          const textPart = parts.find(
-            (p: { text?: string }) => typeof p.text === "string"
-          );
 
           if (imagePart?.inlineData?.data) {
             const mimeType = imagePart.inlineData.mimeType || "image/png";
             return NextResponse.json({
-              text:
-                textPart?.text?.trim() ||
-                `Generated image for: **${lastPrompt}**`,
+              text: `Here is your generated image for: **${lastPrompt}**`,
               image: `data:${mimeType};base64,${imagePart.inlineData.data}`,
             });
           }
         } catch {
-          // Continue to free fallback
+          // Fall through to free fallback
         }
       }
 
-      // Free fallback: fetch on the server and return base64 so Pollinations never opens in a new tab
+      // Option C: Pollinations.ai free server-side fallback
       const seed = Math.floor(Math.random() * 1000000);
-      const imageUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(
-        lastPrompt
-      )}?width=768&height=768&seed=${seed}&nologo=true`;
+      const imageUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent( lastPrompt )}?width=768&height=768&seed=${seed}&nologo=true`;
 
       const imgRes = await fetch(imageUrl, {
         headers: { "User-Agent": "Mozilla/5.0" },
@@ -156,12 +137,11 @@ export async function POST(req: NextRequest) {
       });
 
       const contentType = imgRes.headers.get("content-type") || "";
-
       if (!imgRes.ok || !contentType.startsWith("image/")) {
         return NextResponse.json(
           {
             error:
-              "Free image generator is cooling down (1 image per 45 seconds). Please wait a few seconds and try again.",
+              "Free image generator is cooling down (1 image per 45 seconds). Wait a moment and try again, or add free Cloudflare Workers AI keys for ~100+ fast images/day.",
           },
           { status: 429 }
         );
@@ -176,7 +156,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 2. MULTIMODAL CHAT MODE (Text + Images + PDFs + Audio + Live News)
+    // 2. MULTIMODAL CHAT MODE (Text + Images + PDFs + Audio + Live News + Personas)
     const lastUserText = messages[messages.length - 1]?.content?.trim() || "";
     const needsNews =
       /\b(news|headline|headlines|today|latest|current|breaking|happening|update|updates)\b/i.test(
@@ -193,7 +173,8 @@ export async function POST(req: NextRequest) {
       timeZone: "Asia/Kolkata",
     });
 
-    let systemInstruction = `You are Divyanshu AI, a brilliant, helpful, and concise personal AI assistant. Today's date is ${todayStr}.`;
+    const basePersona = PERSONA_PROMPTS[persona] || PERSONA_PROMPTS.general;
+    let systemInstruction = `${basePersona} Today's date is${todayStr}.`;
 
     if (liveNews) {
       systemInstruction += `\n\nBelow are today's live news headlines fetched from Google News. Summarize them clearly in bullet points to answer the user's request:\n${liveNews}`;
@@ -208,10 +189,7 @@ export async function POST(req: NextRequest) {
         for (const file of m.attachments) {
           if (file.data && file.mimeType) {
             parts.push({
-              inlineData: {
-                mimeType: file.mimeType,
-                data: file.data,
-              },
+              inlineData: { mimeType: file.mimeType, data: file.data },
             });
           }
         }
