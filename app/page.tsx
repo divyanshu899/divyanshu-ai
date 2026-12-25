@@ -77,7 +77,6 @@ export default function Home() {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
 
-  // Load saved chat history from localStorage
   useEffect(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
@@ -90,7 +89,6 @@ export default function Home() {
     }
   }, []);
 
-  // Save active chat to localStorage (strip large base64 data so storage stays fast)
   useEffect(() => {
     if (messages.length === 0) return;
 
@@ -501,7 +499,6 @@ export default function Home() {
             </div>
 
             <div className="flex items-center gap-1.5 sm:gap-2">
-              {/* Persona Selector */}
               <select
                 value={persona}
                 onChange={(e) => setPersona(e.target.value as Persona)}
@@ -515,7 +512,6 @@ export default function Home() {
                 ))}
               </select>
 
-              {/* Image Mode Button */}
               <button
                 type="button"
                 onClick={() => setMode((m) => (m === "chat" ? "image" : "chat"))}
@@ -535,7 +531,6 @@ export default function Home() {
                 </span>
               </button>
 
-              {/* Export Chat */}
               {messages.length > 0 && (
                 <button
                   type="button"
@@ -549,7 +544,6 @@ export default function Home() {
                 </button>
               )}
 
-              {/* Light/Dark Mode Toggle */}
               <button
                 type="button"
                 onClick={() => setDarkMode((d) => !d)}
@@ -621,7 +615,6 @@ export default function Home() {
                           : "py-0.5 space-y-2.5"
                       }`}
                     >
-                      {/* User Attachments */}
                       {msg.attachments && msg.attachments.length > 0 && (
                         <div className="flex flex-wrap gap-2">
                           {msg.attachments.map((att, i) =>
@@ -652,7 +645,6 @@ export default function Home() {
                         </div>
                       )}
 
-                      {/* Message Text */}
                       {msg.role === "model" ? (
                         msg.isError ? (
                           <div className="flex items-start gap-2">
@@ -670,7 +662,6 @@ export default function Home() {
                         )
                       )}
 
-                      {/* Generated Image */}
                       {msg.generatedImage && (
                         <div className="pt-2 space-y-2">
                           <img
@@ -690,7 +681,6 @@ export default function Home() {
                         </div>
                       )}
 
-                      {/* Free Action Bar on AI Replies (Read Aloud, Copy, Regenerate) */}
                       {msg.role === "model" && !msg.isError && (
                         <div className={`flex items-center gap-2 pt-1 text-xs ${subText}`}>
                           <button

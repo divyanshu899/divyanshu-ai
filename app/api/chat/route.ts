@@ -82,11 +82,69 @@ async function fetchLiveNews(query: string): Promise<string> {
         const pubDate =
           block.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1]?.trim() || "";
         return title
-          ? `${idx + 1}.${title}${pubDate ? ` (${pubDate})` : ""}` : ""; }) .filter(Boolean);  return headlines.join("\n"); } catch { return ""; } }  export async function POST(req: NextRequest) { try { const { messages, mode, persona = "general", }: { messages: IncomingMessage[]; mode?: "chat" \vert{} "image"; persona?: Persona; } = await req.json();  if (!messages \vert{}\vert{} !Array.isArray(messages) \vert{}\vert{} messages.length === 0) { return NextResponse.json( { error: "Messages array is required" }, { status: 400 } ); }  // 1. IMAGE GENERATION MODE if (mode === "image") { const lastPrompt = messages[messages.length - 1]?.content?.trim(); if (!lastPrompt) { return NextResponse.json( { error: "Please describe the image you want to create." }, { status: 400 } ); }  // Option A: Cloudflare Workers AI (Free 10,000 Neurons/day, fast, no watermark) const cfAccountId = process.env.CLOUDFLARE_ACCOUNT_ID; const cfApiToken = process.env.CLOUDFLARE_API_TOKEN; if (cfAccountId && cfApiToken) { try { const cfRes = await fetch( `https://api.cloudflare.com/client/v4/accounts/${cfAccountId}/ai/run/@cf/black-forest-labs/flux-1-schnell`,
+          ? `${idx + 1}. ${title}${pubDate ? ` (${pubDate})` : ""}`
+          : "";
+      })
+      .filter(Boolean);
+
+    return headlines.join("\n");
+  } catch {
+    return "";
+  }
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const {
+      messages,
+      mode,
+      persona = "general",
+    }: {
+      messages: IncomingMessage[];
+      mode?: "chat" | "image";
+      persona?: Persona;
+    } = await req.json();
+
+    if (!messages || !Array.isArray(messages) || messages.length === 0) {
+      return NextResponse.json(
+        { error: "Messages array is required" },
+        { status: 400 }
+      );
+    }
+
+    // 1. IMAGE GENERATION MODE
+    if (mode === "image") {
+      const lastPrompt = messages[messages.length - 1]?.content?.trim();
+      if (!lastPrompt) {
+        return NextResponse.json(
+          { error: "Please describe the image you want to create." },
+          { status: 400 }
+        );
+      }
+
+      // Option A: Cloudflare Workers AI (Free 10,000 Neurons/day, fast, no watermark)
+      const cfAccountId = process.env.CLOUDFLARE_ACCOUNT_ID;
+      const cfApiToken = process.env.CLOUDFLARE_API_TOKEN;
+      if (cfAccountId && cfApiToken) {
+        try {
+          const cfRes = await fetch(
+            `https://api.cloudflare.com/client/v4/accounts/${cfAccountId}/ai/run/@cf/black-forest-labs/flux-1-schnell`,
             {
               method: "POST",
               headers: {
-                Authorization: `Bearer ${cfApiToken}`, "Content-Type": "application/json", }, body: JSON.stringify({ prompt: lastPrompt, num_steps: 4 }), } );  if (cfRes.ok) { const cfData = await cfRes.json(); if (cfData?.result?.image) { return NextResponse.json({ text: `Here is your generated image for: **${lastPrompt}**`, image: `data:image/jpeg;base64,${cfData.result.image}`,
+                Authorization: `Bearer ${cfApiToken}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({ prompt: lastPrompt, num_steps: 4 }),
+            }
+          );
+
+          if (cfRes.ok) {
+            const cfData = await cfRes.json();
+            if (cfData?.result?.image) {
+              return NextResponse.json({
+                text: `Here is your generated image for: **${lastPrompt}**`,
+                image: `data:image/jpeg;base64,${cfData.result.image}`,
               });
             }
           }
@@ -129,7 +187,9 @@ async function fetchLiveNews(query: string): Promise<string> {
 
       // Option C: Pollinations.ai free server-side fallback
       const seed = Math.floor(Math.random() * 1000000);
-      const imageUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent( lastPrompt )}?width=768&height=768&seed=${seed}&nologo=true`;
+      const imageUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(
+        lastPrompt
+      )}?width=768&height=768&seed=${seed}&nologo=true`;
 
       const imgRes = await fetch(imageUrl, {
         headers: { "User-Agent": "Mozilla/5.0" },
@@ -174,7 +234,7 @@ async function fetchLiveNews(query: string): Promise<string> {
     });
 
     const basePersona = PERSONA_PROMPTS[persona] || PERSONA_PROMPTS.general;
-    let systemInstruction = `${basePersona} Today's date is${todayStr}.`;
+    let systemInstruction = `${basePersona} Today's date is ${todayStr}.`;
 
     if (liveNews) {
       systemInstruction += `\n\nBelow are today's live news headlines fetched from Google News. Summarize them clearly in bullet points to answer the user's request:\n${liveNews}`;
